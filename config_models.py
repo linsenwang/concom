@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
-from typing import Any, Optional
-
+import math
+from dataclasses import asdict, dataclass, field
+from typing import Any
 
 PROFILE_VERSION = 2
 
@@ -12,6 +12,7 @@ PROFILE_VERSION = 2
 # ---------------------------------------------------------------------------
 # Hardware mapping
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class ButtonMapping:
@@ -49,7 +50,7 @@ HARDWARE_DISPATCH = {
 }
 
 
-def hardware_input_from_value(value: Any) -> Optional[HardwareInput]:
+def hardware_input_from_value(value: Any) -> HardwareInput | None:
     """Parse old list/dict formats and new dataclass dicts into a hardware input."""
     if value is None:
         return None
@@ -85,14 +86,18 @@ def hardware_input_from_value(value: Any) -> Optional[HardwareInput]:
     return None
 
 
-def hardware_input_to_value(hw: Optional[HardwareInput]) -> Optional[Any]:
+def hardware_input_to_value(hw: HardwareInput | None) -> Any | None:
     if hw is None:
         return None
-    return [hw.kind, hw.index] if hw.kind != "axes" else {
-        "type": "axes",
-        "x_axis": hw.x_axis,
-        "y_axis": hw.y_axis,
-    }
+    return (
+        [hw.kind, hw.index]
+        if hw.kind != "axes"
+        else {
+            "type": "axes",
+            "x_axis": hw.x_axis,
+            "y_axis": hw.y_axis,
+        }
+    )
 
 
 # The d-pad reaches the runtime both as four buttons (UP/DOWN/LEFT/RIGHT) and
@@ -109,18 +114,19 @@ DPAD_AXIS_INPUTS: dict[str, tuple[str, str]] = {
 class HardwareMapping:
     name: str = ""
     # Logical input name -> hardware input
-    inputs: dict[str, Optional[HardwareInput]] = field(default_factory=dict)
+    inputs: dict[str, HardwareInput | None] = field(default_factory=dict)
 
-    def get(self, name: str) -> Optional[HardwareInput]:
+    def get(self, name: str) -> HardwareInput | None:
         return self.inputs.get(name)
 
-    def set(self, name: str, value: Optional[HardwareInput]) -> None:
+    def set(self, name: str, value: HardwareInput | None) -> None:
         self.inputs[name] = value
 
 
 # ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class NoAction:
@@ -215,7 +221,7 @@ class WheelSegment:
 
 @dataclass
 class WheelAction:
-    """Hold the bound button to show a radial menu, aim with a stick, release to fire."""
+    """Hold the bound button to show a radial menu, aim and return to centre to fire."""
 
     kind: str = "wheel"
     segments: list[WheelSegment] = field(default_factory=list)
@@ -274,7 +280,7 @@ def wheel_segments_from_value(value: Any) -> list[WheelSegment]:
     return segments
 
 
-def action_from_dict(d: Optional[dict[str, Any]]) -> Action:
+def action_from_dict(d: dict[str, Any] | None) -> Action:
     if not d:
         return NoAction()
     kind = d.get("kind") or d.get("type") or "none"
@@ -310,6 +316,7 @@ def action_to_dict(action: Action) -> dict[str, Any]:
 # Layer & Profile
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class Layer:
     name: str = "default"
@@ -323,10 +330,23 @@ class ProfileSettings:
     scroll_initial_delay: float = 0.3
     scroll_repeat_rate: float = 0.05
     # Input poll period in seconds. Raising the rate only makes the pointer
-    # smoother; it does not change how fast it travels.  The cost is per-wakeup
-    # though: polling at 500 Hz (0.002) measured ~1.2 points of CPU more than
-    # 250 Hz with no gain, since the pad cannot deliver new data that fast.
-    poll_interval: float = 0.004
+    # smoother; it does not change how fast it travels.  500 Hz (0.002) costs
+    # roughly a point of CPU more than 250 Hz, and that is worth paying: at
+    # 4 ms the cursor visibly stutters even though the loop's timing is just as
+    # regular.  Lower it to trade smoothness for CPU.
+    poll_interval: float = 0.002
+    idle_timeout: float = 600.0
+    idle_action: str = "standby"  # standby waits for reconnection, exit stops PM2
+
+    def validate(self) -> None:
+        check_number("空闲秒数", self.idle_timeout, 0)
+        check_number("轮询间隔（秒）", self.poll_interval, 0.001, 0.05)
+        if self.idle_action not in ("standby", "exit"):
+            raise ValueError("超时动作应为 standby 或 exit")
+        check_number("鼠标灵敏度", self.mouse_sensitivity, 0)
+        check_number("鼠标死区", self.mouse_deadzone, 0, 1)
+        check_number("首次延迟", self.scroll_initial_delay, 0)
+        check_number("滚轮间隔", self.scroll_repeat_rate, 0.001)
 
 
 @dataclass
@@ -354,3 +374,102 @@ class Profile:
     def set_action(self, layer_name: str, input_name: str, action: Action) -> None:
         layer = self.get_or_create_layer(layer_name)
         layer.actions[input_name] = action
+
+
+def check_number(label: str, value: float, minimum: float, maximum: float = math.inf) -> None:
+    if (
+        type(value) not in (float, int)
+        or not minimum <= value <= maximum
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
+        limits = f"{minimum:g} 到 {maximum:g}" if math.isfinite(maximum) else f"至少 {minimum:g}"
+        raise ValueError(f"{label}应为{limits} 的数字")
+
+
+MODIFIER_NAMES = {"cmd", "alt", "ctrl", "shift"}
+MODIFIER_NAMES.update({k + suffix for k in MODIFIER_NAMES for suffix in ("_r", "_l")})
+KEY_NAMES = (
+    MODIFIER_NAMES
+    | {
+        "alt_gr",
+        "backspace",
+        "caps_lock",
+        "delete",
+        "down",
+        "end",
+        "enter",
+        "esc",
+        "home",
+        "left",
+        "page_down",
+        "page_up",
+        "right",
+        "space",
+        "tab",
+        "up",
+        "media_play_pause",
+        "media_volume_mute",
+        "media_volume_down",
+        "media_volume_up",
+        "media_previous",
+        "media_next",
+        "media_eject",
+    }
+    | {f"f{i}" for i in range(1, 21)}
+)
+
+
+def validate_action(action: Action) -> None:
+    if isinstance(action, MouseMoveAction):
+        check_number("灵敏度", action.sensitivity, 0)
+        check_number("死区", action.deadzone, 0, 1)
+        if (action.x_axis, action.y_axis) not in (("lx", "ly"), ("rx", "ry"), ("dx", "dy")):
+            raise ValueError("鼠标移动轴无效")
+    if isinstance(action, (ScrollAction, AnalogScrollAction)):
+        check_number("速度", action.speed, 0)
+        if action.direction not in (-1, 1):
+            raise ValueError("滚动方向应为 -1 或 1")
+        check_number("首次延迟", action.initial_delay, 0)
+        check_number("重复间隔", action.repeat_rate, 0.001)
+    if isinstance(action, AnalogScrollAction):
+        if action.axis not in ("lt", "rt", "lx", "ly", "rx", "ry"):
+            raise ValueError("模拟滚轮轴无效")
+        check_number("阈值", action.threshold, -1, 1)
+        if action.threshold == 0:
+            raise ValueError("阈值为 0 会持续滚动，请设为非零值")
+    if isinstance(action, KeyAction):
+        if not isinstance(action.key, str) or not action.key.strip():
+            raise ValueError("请填写键名")
+        if len(action.key) != 1 and action.key not in KEY_NAMES:
+            raise ValueError(f"未知键名「{action.key}」，请填写单个字符或有效的按键名称")
+        if not isinstance(action.modifiers, list) or any(
+            not isinstance(key, str) or key not in MODIFIER_NAMES for key in action.modifiers
+        ):
+            raise ValueError("修饰键无效")
+    if isinstance(action, MouseClickAction) and action.button not in ("left", "right", "middle"):
+        raise ValueError("鼠标按键应为 left、right 或 middle")
+    if isinstance(action, CommandAction) and (
+        not isinstance(action.command, str) or not action.command.strip()
+    ):
+        raise ValueError("请填写命令")
+    if isinstance(action, ModifierAction) and (
+        not isinstance(action.target_layer, str) or not action.target_layer.strip()
+    ):
+        raise ValueError("请填写目标层")
+    if isinstance(action, WheelAction):
+        check_number("转轮死区", action.deadzone, 0.01, 1)
+        if (action.pointer_x, action.pointer_y) not in (("lx", "ly"), ("rx", "ry"), ("dx", "dy")):
+            raise ValueError("转轮瞄准轴无效")
+        if not action.segments or not any(seg.width > 0 for seg in action.segments):
+            raise ValueError("请至少保留一个占比大于 0 的分支")
+        for index, seg in enumerate(action.segments, 1):
+            try:
+                kind = seg.action.get("kind", seg.action.get("type", "none"))
+                if kind not in ("key", "mouse_click", "command", "none"):
+                    raise ValueError("分支仅支持按键、点击、命令或留空")
+                nested = action_from_dict(seg.action)
+                if nested.kind != kind:
+                    raise ValueError("分支动作字段无效")
+                validate_action(nested)
+            except ValueError as exc:
+                raise ValueError(f"第 {index} 项 · {exc}") from exc

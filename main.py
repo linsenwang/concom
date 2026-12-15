@@ -1,276 +1,331 @@
-# =============================================================================
-# Controller Companion
-# =============================================================================
+"""Controller Companion · one warm SDL session across disconnects and sleep."""
+
+from __future__ import annotations
+
 import argparse
+import math
 import os
-import re
-import subprocess
+import signal
 import sys
 import time
 
-# Hide pygame support prompt before importing pygame
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "hide"
+os.environ["SDL_NO_SIGNAL_HANDLERS"] = "1"
+os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
 
-import pygame
-from pynput.keyboard import Controller as KeyboardController
-from pynput.mouse import Controller as MouseController
-
-from Action import ProfileRunner
-from config_gui import run_config_gui
-from GenericController import GenericController
-from profile_manager import load_profile
-from run_mapping_tool import run_mapping_tool
-
-# 空闲多久后自动断开蓝牙并退出（秒），默认 10 分钟
-IDLE_TIMEOUT_SECONDS = int(os.environ.get("CC_IDLE_TIMEOUT", "600"))
+# PM2 stop_exit_codes also covers a requested idle exit.
+IDLE_EXIT_CODE = 75
+DEBUG_INPUT = os.getenv("CC_DEBUG_INPUT", "").lower() in ("1", "true", "yes", "on")
+DISCOVERY_INTERVAL = 0.15
+QUIET_INTERVAL = 0.01
+RELOAD_INTERVAL = 0.75
 
 
-KNOWN_GAMEPAD_NAMES = [
-    "Nintendo Switch Pro Controller",
-    "Xbox Series X Controller",
-    "Xbox Wireless Controller",
-    "Pro Controller",
-    "DualSense Wireless Controller",
-    "Controller",
-]
+def _timeout(raw: str) -> float:
+    seconds = float(raw)
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("请输入非负秒数")
+    return seconds
 
 
-def _has_input_activity(state: dict) -> bool:
-    """Return True if any button/axis/trigger is currently active."""
-    if not state:
-        return False
-    pressed = any(state.get("buttons", {}).values())
-    return pressed or (
-        state.get("lt", 0.0) > 0.01
-        or state.get("rt", 0.0) > 0.01
-        or abs(state.get("lx", 0.0)) > 0.15
-        or abs(state.get("ly", 0.0)) > 0.15
-        or abs(state.get("rx", 0.0)) > 0.15
-        or abs(state.get("ry", 0.0)) > 0.15
-    )
-
-
-def disconnect_bluetooth_controller(controller_name: str | None = None) -> None:
-    """Disconnect the controller via blueutil."""
-    try:
-        result = subprocess.run(
-            ["blueutil", "--connected"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except Exception as e:
-        print(f"[Bluetooth] 无法获取已连接设备: {e}")
-        return
-
-    lines = result.stdout.strip().splitlines()
-    targets = []
-    for line in lines:
-        addr_match = re.search(r"address:\s*([0-9a-fA-F:-]{17})", line)
-        name_match = re.search(r'name:\s*"([^"]+)"', line)
-        if not addr_match:
-            continue
-        address = addr_match.group(1)
-        name = name_match.group(1) if name_match else ""
-
-        if controller_name:
-            if controller_name.lower() in name.lower():
-                targets.append((address, name))
-        else:
-            if any(n.lower() in name.lower() for n in KNOWN_GAMEPAD_NAMES):
-                targets.append((address, name))
-
-    for address, name in targets:
+def _idle_timeout_seconds(default: float = 600) -> float:
+    raw = os.getenv("CC_IDLE_TIMEOUT")
+    if raw is not None:
         try:
-            subprocess.run(
-                ["blueutil", "--disconnect", address],
-                capture_output=True,
-                timeout=10,
-            )
-            print(f"[Bluetooth] 已断开 '{name}' ({address})")
-        except Exception as e:
-            print(f"[Bluetooth] 断开 '{name}' 失败: {e}")
+            return _timeout(raw)
+        except ValueError:
+            print(f"[配置] CC_IDLE_TIMEOUT={raw!r} 无效，沿用手柄设置。")
+    return default
 
 
-def wait_for_controller(timeout_seconds: float = 180.0) -> tuple[str, int]:
-    """Wait for a controller and return (name, device_index)."""
-    print("正在初始化系统...")
-    # 只初始化用得到的子系统：pygame.init() 还会拉起 SDL_mixer，它的
-    # CoreAudio 线程即使不放任何声音也在持续唤醒进程（实测约 2% CPU 空转）。
-    pygame.display.init()
-    pygame.joystick.init()
-
-    print(f"等待手柄连接...（{timeout_seconds}秒后自动关闭）", end="", flush=True)
-    start_time = time.time()
-    while pygame.joystick.get_count() == 0:
-        pygame.event.pump()
-        time.sleep(0.5)
-        if time.time() - start_time > timeout_seconds:
-            print(f"\n⏰ 等待超时（{timeout_seconds}秒），未检测到手柄连接，自动关闭。")
-            pygame.quit()
-            sys.exit(0)
-        if int(time.time() - start_time) % 10 == 0:
-            print(".", end="", flush=True)
-
-    print("\n检测到手柄连接！")
-    device_index = 0
-    joystick = pygame.joystick.Joystick(device_index)
-    joystick.init()
-    controller_name = joystick.get_name()
-    print(f"识别设备: '{controller_name}'")
-    return controller_name, device_index
+def _has_input_activity(state: dict, deadzone: float = 0.15) -> bool:
+    return bool(state) and (
+        any(state.get("buttons", {}).values())
+        or state.get("lt", 0) >= 0.01
+        or state.get("rt", 0) >= 0.01
+        or max(
+            abs(state.get("lx", 0)),
+            abs(state.get("ly", 0)),
+            abs(state.get("rx", 0)),
+            abs(state.get("ry", 0)),
+        )
+        > deadzone
+    )
 
 
 def _pace(next_tick: float, poll_interval: float) -> float:
-    """Sleep until the next tick and return the deadline after it.
-
-    Deadlines advance on an absolute schedule, so the work an iteration does
-    cannot stretch the period. A plain `sleep(poll_interval)` at the end of the
-    loop adds that work to every period: a 200 Hz target (5 ms) measured ~145 Hz.
-    """
+    """Use absolute deadlines. Skip missed ticks instead of replaying them."""
     next_tick += poll_interval
     now = time.perf_counter()
     if next_tick <= now:
-        # More than a whole period behind (system hiccup): skip the missed
-        # ticks instead of firing them back to back.
-        next_tick = now + poll_interval
-    else:
-        time.sleep(next_tick - now)
+        return now
+    time.sleep(next_tick - now)
     return next_tick
 
 
-def main_controller_loop(profile, device_index: int, controller_name: str) -> str:
-    """Run the controller loop. Returns a status string."""
-    print("-" * 50)
-    print("启动手柄控制引擎...")
+def _active_profile(devices, preferred: str | None):
+    """Find a mapped device. An unknown first device must not block another one."""
+    from bluetooth import canonical_name
+    from profile_manager import load_profile
 
-    controller = GenericController(
-        profile.hardware,
-        auto_activate_index=device_index,
-        xbox_trigger_fix=True,
+    print("等待手柄连接…" if not preferred else f"等待「{preferred}」连接…", flush=True)
+    warnings = {}
+    while True:
+        devices.pump()
+        for instance, joy in devices.connected.items():
+            name = joy.get_name()
+            if preferred and canonical_name(name) != canonical_name(preferred):
+                continue
+            try:
+                profile = load_profile(name)
+                if any(profile.hardware.inputs.values()):
+                    return instance, name, profile
+                message = f"「{name}」还没有硬件映射，请运行 python main.py --map"
+            except (OSError, ValueError) as exc:
+                message = str(exc)
+            if warnings.get(instance) != message:
+                print(f"[配置] {message}")
+                warnings[instance] = message
+        time.sleep(DISCOVERY_INTERVAL)
+
+
+def _idle_action(settings, args) -> str:
+    return args.idle_action or settings.idle_action
+
+
+def _idle_timeout(settings, args) -> float:
+    return (
+        args.idle_timeout
+        if args.idle_timeout is not None
+        else _idle_timeout_seconds(settings.idle_timeout)
     )
+
+
+def _run_session(devices, instance, name, profile, mouse, keyboard, args) -> bool:
+    """Return True only for an explicit exit after the idle timeout."""
+    from Action import ProfileRunner
+    from bluetooth import canonical_name, set_connection
+    from GenericController import GenericController
+    from profile_manager import file_stamp, profile_path, read_profile
+    from runtime_lock import output_paused
+
+    joy = devices.connected[instance]
+    path = profile_path(profile.name)
+    stamp = file_stamp(path)
+    controller = GenericController(profile.hardware, joy)
     runner = ProfileRunner(profile)
-    mouse = MouseController()
-    keyboard = KeyboardController()
-
-    if controller.active_joy:
-        print("✅ 控制已激活。按 Ctrl+C 退出。")
-    else:
-        print("请按手柄上的任意键来激活控制...")
-
-    last_print_time = 0.0
-    last_input_time = time.time()
-    poll_interval = profile.settings.poll_interval
-    next_tick = time.perf_counter()
+    settings = profile.settings
+    timeout = _idle_timeout(settings, args)
+    last_input = next_tick = time.perf_counter()
+    next_check = next_tick
+    next_print = 0
+    next_lock_check = 0
+    parked = False
+    suspended = False
+    print(
+        f"已激活「{name}」 · {1/settings.poll_interval:g} Hz · "
+        + (f"空闲 {timeout:g} 秒后省电" if timeout else "不自动断开"),
+        flush=True,
+    )
 
     try:
         while True:
+            devices.pump()
+            if instance not in devices.connected:
+                print(f"「{name}」已离线")
+                return False
             state = controller.read()
+            now = time.perf_counter()
+            active = _has_input_activity(state, runner.activity_deadzone)
+            if active:
+                last_input = now
+                if parked:
+                    print("检测到输入，恢复控制。")
+                    parked = False
+            # Recheck immediately on a new press. A shortcut must not leak
+            # into the editor between two periodic checks.
+            new_press = (
+                active
+                and not suspended
+                and (runner.last_state is None or state["buttons"] != runner.last_state["buttons"])
+            )
+            if now >= next_lock_check or new_press:
+                next_lock_check = now + 0.25
+                paused = output_paused()
+                if paused and not suspended:
+                    runner.close()
+                    suspended = True
+                    print("手柄测试中，暂停输出。")
+                if suspended and not paused and not active:
+                    runner = ProfileRunner(profile)
+                    suspended = False
+                    next_check = now
+                    print("测试结束，恢复控制。")
+            # Never swap bindings mid-drag, during a gesture or on a held button.
+            if not suspended and not active and now >= next_check:
+                next_check = now + RELOAD_INTERVAL
+                try:
+                    current = file_stamp(path)
+                    if current != stamp:
+                        stamp = current
+                        new = read_profile(path)
+                        if not any(new.hardware.inputs.values()):
+                            raise ValueError("映射为空")
+                        reader = GenericController(new.hardware, joy)
+                        replacement = ProfileRunner(new)
+                        runner.close()
+                        controller, runner = reader, replacement
+                        profile = new
+                        settings = new.settings
+                        timeout = _idle_timeout(settings, args)
+                        parked = False
+                        last_input = next_tick = time.perf_counter()
+                        print(f"[配置] 已应用 {path.name}")
+                        continue
+                except (ValueError, OSError) as exc:
+                    print(f"[配置] 保留当前设置 · {exc}")
 
-            if state is None:
-                next_tick = _pace(next_tick, poll_interval)
-                continue
+            # Skip identical neutral samples, but always deliver release edges.
+            if not suspended and (active or runner.last_state != state):
+                runner.update(state, mouse, keyboard)
 
-            if state.get("status") == "disconnected":
-                print("\n⚠️ 手柄已断开，等待重新连接...")
-                return "disconnected"
-
-            runner.update(state, mouse, keyboard)
-
-            current_time = time.time()
-
-            # 空闲超时检测
-            if _has_input_activity(state):
-                last_input_time = current_time
-            elif current_time - last_input_time > IDLE_TIMEOUT_SECONDS:
+            if DEBUG_INPUT and active and now > next_print:
+                pressed = [k for k, v in state["buttons"].items() if v]
                 print(
-                    f"\n⏰ 超过 {IDLE_TIMEOUT_SECONDS} 秒没有任何操作，"
-                    "即将断开蓝牙并退出程序。"
+                    f"L ({state['lx']:.2f}, {state['ly']:.2f})  "
+                    f"R ({state['rx']:.2f}, {state['ry']:.2f})  "
+                    f"LT {state['lt']:.2f}  RT {state['rt']:.2f}  {pressed}"
                 )
-                disconnect_bluetooth_controller(controller_name)
-                return "idle_exit"
+                next_print = now + 0.1
 
-            if current_time - last_print_time > 0.1:
-                pressed = sorted(
-                    name for name, is_on in state["buttons"].items() if is_on
+            quiet_for = now - last_input
+            if timeout and not parked and quiet_for >= timeout:
+                print(f"空闲已满 {timeout:g} 秒，尝试断开「{name}」")
+                same_model = sum(
+                    canonical_name(other.get_name()) == canonical_name(name)
+                    for other in devices.connected.values()
                 )
-                is_active = (
-                    pressed
-                    or state["lt"] > 0.01
-                    or state["rt"] > 0.01
-                    or abs(state["lx"]) > 0.15
-                    or abs(state["ly"]) > 0.15
-                    or abs(state["rx"]) > 0.15
-                    or abs(state["ry"]) > 0.15
-                )
-                if is_active:
-                    line = (
-                        f"L:({state['lx']:.2f},{state['ly']:.2f}) "
-                        f"R:({state['rx']:.2f},{state['ry']:.2f}) "
-                        f"LT:{state['lt']:.2f} RT:{state['rt']:.2f} B:{pressed}"
-                    )
-                    print(f"\r{line}\033[K", end="", flush=True)
-                last_print_time = current_time
+                if same_model == 1:
+                    set_connection(name, connect=False)
+                else:
+                    print("[蓝牙] 有多个同型号手柄，跳过断开。")
+                if _idle_action(settings, args) == "exit":
+                    print("空闲省电，停止服务。")
+                    return True
+                # A wired pad, a missing blueutil or delayed removal must not
+                # start a tight disconnect/reopen loop. Resume on input instead.
+                parked = True
+                print("已进入待机，重新连接或操作手柄可恢复。")
 
-            next_tick = _pace(next_tick, poll_interval)
-
-    except KeyboardInterrupt:
-        print("\n\n用户终止程序。")
-        return "exit"
-    except Exception:
-        import traceback
-        traceback.print_exc()
-        return "error"
+            interval = settings.poll_interval
+            if suspended:
+                interval = max(interval, 0.03)
+            elif quiet_for >= 1:
+                interval = max(interval, QUIET_INTERVAL)
+            next_tick = _pace(next_tick, interval)
     finally:
         runner.close()
-        controller.close()
+
+
+def _run_daemon(args) -> None:
+    # Headless SDL still pumps joysticks, but leaves the Cocoa run loop and
+    # window focus to AppKit.
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    import pygame
+
+    from GenericController import Devices
+
+    devices = Devices()
+    # Load output backends once, including while waiting for the first pad.
+    from pynput.keyboard import Controller as KeyboardController
+    from pynput.mouse import Controller as MouseController
+
+    mouse, keyboard = MouseController(), KeyboardController()
+    while True:
+        try:
+            instance, name, profile = _active_profile(devices, args.controller)
+            if _run_session(devices, instance, name, profile, mouse, keyboard, args):
+                raise SystemExit(IDLE_EXIT_CODE)
+        except pygame.error as exc:
+            print(f"[SDL] {exc}，重新检测手柄…")
+            time.sleep(DISCOVERY_INTERVAL)
+
+
+def _check() -> int:
+    """Read-only check. Does not initialise SDL or import input automation."""
+    from importlib.util import find_spec
+    from shutil import which
+
+    from profile_manager import PROFILE_DIR, read_profile
+
+    print(f"Python {sys.version.split()[0]} · {sys.executable}")
+    failed = False
+    for module in ("pygame", "pynput", "tkinter", "AppKit", "Quartz"):
+        present = find_spec(module) is not None
+        print(f"{module} · {'可用' if present else '未找到'}")
+        failed |= not present and module in ("pygame", "pynput")
+    print(f"blueutil · {which('blueutil') or '未安装，无法控制蓝牙'}")
+    for path in sorted(PROFILE_DIR.glob("profile_*.json")):
+        try:
+            p = read_profile(path)
+            if not any(p.hardware.inputs.values()):
+                raise ValueError(f"{path.name} · 未映射")
+            print(f"✓ {p.name} · {len(p.layers)} 层 · {1/p.settings.poll_interval:g} Hz")
+        except (ValueError, OSError) as exc:
+            failed = True
+            print(f"✗ {exc}")
+    return int(failed)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Controller Companion")
-    parser.add_argument(
-        "--map", action="store_true", help="运行手柄硬件映射工具"
-    )
-    parser.add_argument(
-        "--config", action="store_true", help="运行可视化配置界面"
-    )
-    parser.add_argument(
-        "--controller", type=str, default=None, help="指定手柄名称（用于 --config）"
-    )
+    parser = argparse.ArgumentParser(description="Controller Companion · 手柄控制")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--map", action="store_true", help="映射手柄硬件")
+    modes.add_argument("--config", action="store_true", help="编辑配置，支持离线使用")
+    modes.add_argument("--check", action="store_true", help="检查依赖与配置文件")
+    modes.add_argument("--connect", metavar="NAME", help="连接已配对的蓝牙手柄后退出")
+    parser.add_argument("--controller", metavar="NAME", help="只监听此手柄，或打开指定配置")
+    parser.add_argument("--idle-timeout", type=_timeout, metavar="SECONDS", help="空闲断开秒数，0 禁用")
+    parser.add_argument("--idle-action", choices=("standby", "exit"), help="超时后等待重连或退出")
     args = parser.parse_args()
 
-    if args.map:
-        run_mapping_tool()
-        return
+    if args.check:
+        raise SystemExit(_check())
+    if args.connect:
+        from bluetooth import set_connection
 
+        raise SystemExit(0 if set_connection(args.connect, connect=True) else 1)
+    if args.map:
+        from run_mapping_tool import run_mapping_tool
+        from runtime_lock import exclusive, suspend_output
+
+        with exclusive("mapping") as acquired:
+            if acquired:
+                with suspend_output():
+                    run_mapping_tool()
+            else:
+                print("手柄映射已在运行。")
+        return
     if args.config:
+        from config_gui import run_config_gui
+
         run_config_gui(args.controller)
         return
 
-    while True:
-        controller_name, device_index = wait_for_controller()
-        profile = load_profile(controller_name)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    from runtime_lock import exclusive
 
-        if not profile.hardware.inputs:
-            print(f"\n❌ 错误：找不到 '{controller_name}' 的硬件映射。")
-            print("请运行映射工具：python main.py --map")
-            print("或运行配置界面：python main.py --config")
-            time.sleep(5)
-            continue
-
-        print(f"读取配置: '{controller_name}'")
-        result = main_controller_loop(profile, device_index, controller_name)
-
-        if result in ("exit", "idle_exit"):
-            break
-        if result == "disconnected":
-            time.sleep(1)
-            continue
-        if result == "error":
-            time.sleep(2)
-            continue
-
-    pygame.quit()
+    try:
+        with exclusive("engine") as acquired:
+            if not acquired:
+                print("手柄控制已在运行。")
+                raise SystemExit(IDLE_EXIT_CODE)
+            _run_daemon(args)
+    except KeyboardInterrupt:
+        print("已停止手柄控制。")
+    finally:
+        if "pygame" in sys.modules:
+            sys.modules["pygame"].quit()
 
 
 if __name__ == "__main__":

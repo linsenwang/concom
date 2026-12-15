@@ -6,7 +6,7 @@
 - 改配置（可视化界面）：`python3 main.py --config`
 - 重新映射手柄硬件：`python3 main.py --map`
 
-动作写在 `layers.<层名>.<输入名>.action`；转轮分支则是 `...Y.action.segments[]` 里的每一项 `{label, action}`。
+动作直接写在 `layers.<层名>.<输入名>`。快捷菜单分支放在 `layers.default.Y.segments[]`，每一项包含 `label`、`action` 和可选的 `width`。连接、超时和保存方式见 [使用说明](README.md)。
 
 ---
 
@@ -22,7 +22,7 @@
 | `click:right` | 鼠标点击，可选 `left`/`right`/`middle` |
 | `none` 或留空 | 什么也不做 |
 
-Option 键要写 `alt`（写 `opt` 会被当成键名，见后面「坑」）。
+Option 键请写 `alt`。
 
 ---
 
@@ -218,7 +218,7 @@ run:osascript -e 'tell application "Google Chrome"' -e 'if (count of windows) = 
 | `1` | 默认，平均分（6 瓣时每瓣 60°） |
 | `2` | 别人两倍宽 |
 | `0.5` | 别人一半宽。上例里是 `0.5 / 5.5 × 360° ≈ 32.7°`，其余每瓣约 65.5° |
-| `0` | 几乎选不中，等于临时停用这一瓣 |
+| `0` | 隐藏并停用这一瓣，至少保留一个占比大于 0 的分支 |
 
 份额只按相对比例算，总角度永远 360°，所以收窄一瓣会把多出来的角度分给其他瓣。把「关闭页面」这类会丢东西的操作收窄，是降低误触的常见用法。
 
@@ -275,7 +275,7 @@ run:osascript -e 'tell application "Google Chrome"' -e 'if (count of windows) = 
 
 ## 五、键名与修饰键
 
-修饰键只认这四个：`cmd` `alt` `ctrl` `shift`。
+界面提供四个常用修饰键：`cmd` `alt` `ctrl` `shift`。
 
 键名按 pynput 的 `Key` 成员解析（实测 python3.12 + pynput，macOS 上可用的是这些）：
 
@@ -298,7 +298,7 @@ page_down  page_up
 }
 ```
 
-注意 macOS 的 pynput 没有 `print_screen`、`insert`、`num_lock`、`pause` 这些名字，也没有 `*_l` 后缀（`cmd_l`/`shift_l`/`ctrl_l`/`alt_l` 不存在，只有 `ctrl_r`、`alt_r`、`cmd_r`、`shift_r`）。
+当前 macOS 配置不接受 `print_screen`、`insert`、`num_lock` 和 `pause`。未知键名会在保存或加载时提示。
 
 ---
 
@@ -306,15 +306,17 @@ page_down  page_up
 
 - **键盘类动作只在「按下」那一瞬间触发一次**，长按不连发。想连发就在 `command` 里自己写循环，或改按键的按下沿处理。
 - **`mouse_click` 放在普通按键上是「按住=按下、松开=抬起」**（可以按住 A 拖拽），但放在转轮分支里是 `trigger_once`，也就是单击一下。
-- **单行写法里 `+` 是分隔符**，所以「按加号键」在单行写法里表达不了（`cmd++` 会被解析成只有修饰键）。这种键用 JSON 的 `"key": "+"` 形式。
-- **单行写法里 Option 必须写 `alt`**：`cmd+opt+esc` 会把 `opt` 当键名丢掉，正确是 `cmd+alt+esc`。
+- **加号键**可直接填 `+`，组合键可写 `cmd++`。
+- **单行写法里 Option 必须写 `alt`**：`cmd+opt+esc` 会提示修饰键无效，正确是 `cmd+alt+esc`。
 - **命令里的双引号**：写进 JSON 时是 `\"`。用配置界面填的话它会自己转义，不用管。
 - **转轮取消**：先松开绑定的键就是取消；取消后摇杆要回中，鼠标才会恢复移动（防止光标乱飞）。
-- **改 JSON 只影响动作**。换了手柄型号要先 `python3 main.py --map` 重新映射硬件段。
+- **保存后自动重载**。松开按键并回中后生效。编辑器在前台时会暂停输出，切回其他窗口即可恢复。
 
 ---
 
 ## 七、改完自检
+
+运行 `python main.py --check` 可一次检查所有手柄配置和依赖。也可以单独检查某个文件。
 
 ```bash
 # 1. JSON 语法

@@ -5,26 +5,26 @@ from __future__ import annotations
 import math
 import subprocess
 import time
-from typing import Any, Optional
+from typing import Any
 
 from pynput.keyboard import Key
 from pynput.mouse import Button
 
 from config_models import (
-    Action as ActionConfig,
+    DPAD_AXIS_INPUTS,
     AnalogScrollAction,
     CapsWriterAction,
     CommandAction,
-    DPAD_AXIS_INPUTS,
     KeyAction,
     ModifierAction,
     MouseClickAction,
-    MouseMoveAction,
     Profile,
-    ScrollAction,
     WheelAction,
     action_from_dict,
 )
+from config_models import Action as ActionConfig
+from config_models import MouseMoveAction as MouseMoveConfig
+from config_models import ScrollAction as ScrollConfig
 from wheel_overlay import RadialWheelOverlay, direction_to_index
 
 # ---------------------------------------------------------------------------
@@ -33,8 +33,9 @@ from wheel_overlay import RadialWheelOverlay, direction_to_index
 
 try:
     import Quartz
+
     _QUARTZ = True
-except Exception:
+except (ImportError, OSError):
     _QUARTZ = False
 
 
@@ -72,11 +73,11 @@ class ScreenBounds:
     """Lazy, refreshable screen bounds cache."""
 
     def __init__(self) -> None:
-        self._bounds: Optional[tuple[int, int, int, int]] = None
+        self._bounds: tuple[int, int, int, int] | None = None
         self._last_update = 0.0
 
     def get(self, ttl: float = 5.0) -> tuple[int, int, int, int]:
-        now = time.time()
+        now = time.perf_counter()
         if self._bounds is None or now - self._last_update > ttl:
             self._bounds = _get_virtual_screen_bounds()
             self._last_update = now
@@ -96,7 +97,7 @@ _BUTTON_CACHE: dict[str, Button] = {}
 
 def resolve_key(name: str) -> Key | str:
     if name not in _KEY_CACHE:
-        key = getattr(Key, name, None)
+        key = Key.__members__.get(name)
         _KEY_CACHE[name] = key if key is not None else name
     return _KEY_CACHE[name]
 
@@ -112,11 +113,17 @@ def resolve_mouse_button(name: str) -> Button:
 # Action runtime base class
 # ---------------------------------------------------------------------------
 
+
 class RuntimeAction:
+    _input_name = ""
+
+    def deactivate(self, mouse: Any) -> None:
+        """Release only outputs owned by this action when it loses its binding."""
+
     def update(
         self,
         state: dict[str, Any],
-        last_state: Optional[dict[str, Any]],
+        last_state: dict[str, Any] | None,
         mouse: Any,
         keyboard: Any,
         current_time: float,
@@ -125,14 +132,17 @@ class RuntimeAction:
 
     def trigger_once(self, mouse: Any, keyboard: Any) -> None:
         """Fire the action immediately, ignoring button state (used by the wheel)."""
-        pass
 
 
 # ---------------------------------------------------------------------------
 # Concrete runtime actions
 # ---------------------------------------------------------------------------
 
+
 class NoRuntimeAction(RuntimeAction):
+    def __init__(self, config):
+        pass
+
     def update(self, state, last_state, mouse, keyboard, current_time):
         pass
 
@@ -150,15 +160,19 @@ MAX_MOTION_DT = 0.05
 
 
 class MouseMoveRuntimeAction(RuntimeAction):
-    def __init__(self, config: MouseMoveAction):
+    def __init__(self, config: MouseMoveConfig):
         self.config = config
-        self._last_time: Optional[float] = None
+        self._last_time: float | None = None
         self._carry_x = 0.0
         self._carry_y = 0.0
 
+    def deactivate(self, mouse):
+        self._last_time = None
+        self._carry_x = self._carry_y = 0
+
     def _tick_scale(self, current_time: float) -> float:
         """How many MOTION_TICKs of movement this update is worth."""
-        if self._last_time is None:
+        if self._last_time is None or current_time - self._last_time > MAX_MOTION_DT:
             dt = MOTION_TICK
         else:
             dt = min(max(current_time - self._last_time, 0.0), MAX_MOTION_DT)
@@ -166,8 +180,6 @@ class MouseMoveRuntimeAction(RuntimeAction):
         return dt / MOTION_TICK
 
     def update(self, state, last_state, mouse, keyboard, current_time):
-        scale = self._tick_scale(current_time)
-
         lx = state.get(self.config.x_axis, 0.0)
         ly = state.get(self.config.y_axis, 0.0)
 
@@ -177,18 +189,22 @@ class MouseMoveRuntimeAction(RuntimeAction):
             ly = 0.0
 
         if lx == 0.0 and ly == 0.0:
+            self._last_time = None
             return
+        scale = self._tick_scale(current_time)
 
         # Carry the sub-pixel remainder between updates: without it a slow
         # stick deflection rounds down to zero and the cursor never starts
         # moving until the stick is pushed most of the way out.
-        target_x = (lx ** 3) * self.config.sensitivity * scale + self._carry_x
-        target_y = -(ly ** 3) * self.config.sensitivity * scale + self._carry_y
+        target_x = (lx**3) * self.config.sensitivity * scale + self._carry_x
+        target_y = -(ly**3) * self.config.sensitivity * scale + self._carry_y
         step_x = math.floor(target_x)
         step_y = math.floor(target_y)
         self._carry_x = target_x - step_x
         self._carry_y = target_y - step_y
 
+        if step_x == step_y == 0:
+            return
         x, y = mouse.position
         bounds = SCREEN_BOUNDS.get()
         new_x = min(max(bounds[0], x + step_x), bounds[2] - 1)
@@ -207,28 +223,36 @@ class MouseClickRuntimeAction(RuntimeAction):
     def __init__(self, config: MouseClickAction):
         self.config = config
         self.button = resolve_mouse_button(config.button)
+        self.pressed = False
+
+    def deactivate(self, mouse):
+        if self.pressed:
+            mouse.release(self.button)
+            self.pressed = False
 
     def trigger_once(self, mouse, keyboard):
         mouse.click(self.button)
 
     def update(self, state, last_state, mouse, keyboard, current_time):
-        input_name = getattr(self, "_input_name", "")
+        input_name = self._input_name
         is_pressed = state["buttons"].get(input_name, False)
-        was_pressed = (
-            last_state["buttons"].get(input_name, False) if last_state else False
-        )
+        was_pressed = last_state["buttons"].get(input_name, False) if last_state else False
         if is_pressed and not was_pressed:
+            self.pressed = True
             mouse.press(self.button)
-        elif not is_pressed and was_pressed:
-            mouse.release(self.button)
+        elif not is_pressed:
+            self.deactivate(mouse)
 
 
-class RepeatingScrollMixin:
+class RepeatingScrollAction(RuntimeAction):
     """Shared timing logic for scroll actions."""
 
     def __init__(self):
         self.pressed = False
         self.next_scroll_time = 0.0
+
+    def deactivate(self, mouse):
+        self.pressed = False
 
     def _update_scroll(
         self,
@@ -251,13 +275,13 @@ class RepeatingScrollMixin:
             self.pressed = False
 
 
-class ScrollRuntimeAction(RuntimeAction, RepeatingScrollMixin):
-    def __init__(self, config: ScrollAction):
+class ScrollRuntimeAction(RepeatingScrollAction):
+    def __init__(self, config: ScrollConfig):
         super().__init__()
         self.config = config
 
     def update(self, state, last_state, mouse, keyboard, current_time):
-        input_name = getattr(self, "_input_name", "")
+        input_name = self._input_name
         is_down = state["buttons"].get(input_name, False)
         self._update_scroll(
             is_down,
@@ -269,7 +293,7 @@ class ScrollRuntimeAction(RuntimeAction, RepeatingScrollMixin):
         )
 
 
-class AnalogScrollRuntimeAction(RuntimeAction, RepeatingScrollMixin):
+class AnalogScrollRuntimeAction(RepeatingScrollAction):
     def __init__(self, config: AnalogScrollAction):
         super().__init__()
         self.config = config
@@ -302,11 +326,9 @@ class KeyRuntimeAction(RuntimeAction):
             keyboard.tap(self.key)
 
     def update(self, state, last_state, mouse, keyboard, current_time):
-        input_name = getattr(self, "_input_name", "")
+        input_name = self._input_name
         is_pressed = state["buttons"].get(input_name, False)
-        was_pressed = (
-            last_state["buttons"].get(input_name, False) if last_state else False
-        )
+        was_pressed = last_state["buttons"].get(input_name, False) if last_state else False
         if is_pressed and not was_pressed:
             self.trigger_once(mouse, keyboard)
 
@@ -326,6 +348,11 @@ class CapsWriterRuntimeAction(RuntimeAction):
         self.config = config
         self.recording = False
 
+    def deactivate(self, mouse):
+        if self.recording:
+            self._call_hammerspoon("CapsWriterGamepadStop")
+            self.recording = False
+
     def _call_hammerspoon(self, func_name: str) -> None:
         script = f'tell application "Hammerspoon" to execute lua code "{func_name}()"'
         try:
@@ -333,24 +360,21 @@ class CapsWriterRuntimeAction(RuntimeAction):
                 ["osascript", "-e", script],
                 capture_output=True,
                 timeout=2,
+                check=True,
             )
-        except Exception as e:
+        except (OSError, subprocess.SubprocessError) as e:
             print(f"[CapsWriter] Hammerspoon call failed ({func_name}): {e}")
 
     def update(self, state, last_state, mouse, keyboard, current_time):
-        input_name = getattr(self, "_input_name", "")
+        input_name = self._input_name
         is_pressed = state["buttons"].get(input_name, False)
-        was_pressed = (
-            last_state["buttons"].get(input_name, False) if last_state else False
-        )
+        was_pressed = last_state["buttons"].get(input_name, False) if last_state else False
 
         if is_pressed and not was_pressed:
             self._call_hammerspoon("CapsWriterGamepadStart")
             self.recording = True
-        elif not is_pressed and was_pressed:
-            if self.recording:
-                self._call_hammerspoon("CapsWriterGamepadStop")
-                self.recording = False
+        elif not is_pressed:
+            self.deactivate(mouse)
 
 
 class CommandRuntimeAction(RuntimeAction):
@@ -364,15 +388,13 @@ class CommandRuntimeAction(RuntimeAction):
             return
         try:
             subprocess.Popen(self.config.command, shell=True)
-        except Exception as e:
-            print(f"[Command] 执行失败 ({self.config.command}): {e}")
+        except (OSError, ValueError) as e:
+            print(f"[Command] 执行失败 · {e}")
 
     def update(self, state, last_state, mouse, keyboard, current_time):
-        input_name = getattr(self, "_input_name", "")
+        input_name = self._input_name
         is_pressed = state["buttons"].get(input_name, False)
-        was_pressed = (
-            last_state["buttons"].get(input_name, False) if last_state else False
-        )
+        was_pressed = last_state["buttons"].get(input_name, False) if last_state else False
         if is_pressed and not was_pressed:
             self.trigger_once(mouse, keyboard)
 
@@ -385,6 +407,7 @@ class WheelRuntimeAction(RuntimeAction):
     The stick used for aiming is relieved of its normal duty (mouse movement)
     for as long as the wheel is open, see ProfileRunner.update.
     """
+
     def __init__(self, config: WheelAction):
         self.config = config
         self.segments: list[tuple[str, RuntimeAction]] = [
@@ -396,11 +419,13 @@ class WheelRuntimeAction(RuntimeAction):
         ]
         # Petal shares: a petal's slice of the circle is width / sum(widths).
         self.weights: list[float] = [segment.width for segment in config.segments]
-        self.overlay = RadialWheelOverlay(weights=self.weights)
+        self.overlay = RadialWheelOverlay(
+            weights=self.weights,
+            actions=[segment.action for segment in config.segments],
+        )
         self.visible = False
         self.selected = -1
         self._aimed = False
-        self._fired = False
         self._await_recenter = False
         self._warned = False
 
@@ -425,12 +450,9 @@ class WheelRuntimeAction(RuntimeAction):
         if not self.segments:
             return
         self.visible = True
-        self.selected = -1
+        self.selected = -2  # force first draw, even for a centred stick
         self._aimed = False
-        self._fired = False
-        if self.overlay.available:
-            self.overlay.show(self.labels, -1)
-        elif not self._warned:
+        if not self.overlay.available and not self._warned:
             self._warned = True
             print("[转轮] 无法创建悬浮窗，改为在终端提示选中项。")
 
@@ -451,6 +473,10 @@ class WheelRuntimeAction(RuntimeAction):
 
     def _aim(self, state: dict[str, Any], mouse: Any, keyboard: Any) -> None:
         index = self._point_at(state)
+        # Once aimed, require a definite return towards centre. Small variations
+        # at the selection threshold must not accidentally execute a shortcut.
+        if index < 0 and self._aimed and self._deflected(state):
+            return
         if index >= 0:
             self._aimed = True
         elif self._aimed:
@@ -468,7 +494,6 @@ class WheelRuntimeAction(RuntimeAction):
 
     def _fire(self, mouse: Any, keyboard: Any) -> None:
         index = self.selected
-        self._fired = True
         self._hide()
         if 0 <= index < len(self.segments):
             label, runtime = self.segments[index]
@@ -479,38 +504,31 @@ class WheelRuntimeAction(RuntimeAction):
         """Drop the overlay without firing anything."""
         self._hide()
         self._aimed = False
-        self._fired = False
         self._await_recenter = False
 
+    def cancel(self, state):
+        self.hide()
+        self._await_recenter = self._deflected(state)
+
+    def _deflected(self, state):
+        x, y = self.pointer_axes
+        return math.hypot(state.get(x, 0), state.get(y, 0)) > min(0.15, self.config.deadzone * 0.7)
+
     def update(self, state, last_state, mouse, keyboard, current_time):
-        input_name = getattr(self, "_input_name", "")
-        is_down = state["buttons"].get(input_name, False)
-        was_down = (
-            last_state["buttons"].get(input_name, False) if last_state else False
-        )
-
-        if self._await_recenter and self._point_at(state) < 0:
-            self._await_recenter = False  # stick is home again
-
-        if not is_down:
-            if was_down or self.visible:
-                if self._fired:
-                    self.hide()
-                else:
-                    # Right hand let go first: cancel. Keep the aiming stick
-                    # muzzled until it falls back to centre so cancelling does
-                    # not fling the cursor across the screen.
-                    deflected = self._point_at(state) >= 0
-                    self.hide()  # resets the muzzle flag
-                    self._await_recenter = deflected
-                    print("[转轮] 取消")
+        down = state["buttons"].get(self._input_name, False)
+        was_down = bool(last_state and last_state["buttons"].get(self._input_name))
+        if not down:
+            self._await_recenter = (self.visible or self._await_recenter) and self._deflected(state)
+            if self.visible:
+                self._hide()
             return
-
+        if self._await_recenter and not self._deflected(state):
+            self._await_recenter = False
         if not was_down:
+            self._await_recenter = False
             self._open()
-        if self._fired:
-            return
-        self._aim(state, mouse, keyboard)
+        if self.visible:
+            self._aim(state, mouse, keyboard)
 
 
 ACTION_RUNTIME_MAP = {
@@ -529,97 +547,121 @@ ACTION_RUNTIME_MAP = {
 
 def build_runtime_action(config: ActionConfig) -> RuntimeAction:
     cls = ACTION_RUNTIME_MAP.get(config.kind, NoRuntimeAction)
-    return cls(config)  # type: ignore[arg-type]
+    return cls(config)
 
 
 # ---------------------------------------------------------------------------
 # Profile runner
 # ---------------------------------------------------------------------------
 
+
 class ProfileRunner:
     """Runs a Profile: determines active layer and executes its actions."""
 
     def __init__(self, profile: Profile):
         self.profile = profile
-        self._runtime_actions: dict[tuple[str, str], RuntimeAction] = {}
-        self._wheel_actions: list[WheelRuntimeAction] = []
-        for layer_name, layer in profile.layers.items():
-            for input_name, action_cfg in layer.actions.items():
-                runtime = build_runtime_action(action_cfg)
-                runtime._input_name = input_name  # type: ignore[attr-defined]
-                if isinstance(runtime, WheelRuntimeAction):
-                    self._wheel_actions.append(runtime)
-                self._runtime_actions[(layer_name, input_name)] = runtime
-        self.last_state: Optional[dict[str, Any]] = None
+        self._layers = {}
+        self._modifiers = {}
+        self._wheels = {}
+        self._wheel: WheelRuntimeAction | None = None
+        self._active_layer = "default"
+        self._mouse = None
+        self.activity_deadzone = 1.0
+        for name, layer in profile.layers.items():
+            actions, modifiers, wheels = [], [], []
+            for key, config in layer.actions.items():
+                if isinstance(config, ModifierAction):
+                    modifiers.append((key, config.target_layer))
+                    continue
+                if config.kind == "none":
+                    continue
+                action = build_runtime_action(config)
+                action._input_name = key
+                if isinstance(action, WheelRuntimeAction):
+                    wheels.append(action)
+                else:
+                    actions.append(action)
+                if config.kind == "mouse_move":
+                    self.activity_deadzone = min(self.activity_deadzone, config.deadzone)
+            self._layers[name] = actions
+            self._modifiers[name] = modifiers
+            self._wheels[name] = wheels
+        if self.activity_deadzone == 1.0:
+            self.activity_deadzone = profile.settings.mouse_deadzone
+        self.last_state: dict[str, Any] | None = None
 
-    def _resolve_layer(
-        self, state: dict[str, Any], layer_name: str = "default", visited: Optional[set[str]] = None
-    ) -> str:
-        if visited is None:
-            visited = set()
-        if layer_name in visited:
-            return layer_name
-        visited.add(layer_name)
-
-        layer = self.profile.layers.get(layer_name)
-        if not layer:
-            return "default"
-
-        for input_name, action_cfg in layer.actions.items():
-            if isinstance(action_cfg, ModifierAction):
-                if state["buttons"].get(input_name, False):
-                    return self._resolve_layer(state, action_cfg.target_layer, visited)
-        return layer_name
+    def _resolve_layer(self, buttons):
+        name = "default"
+        visited = set()
+        while name not in visited:
+            visited.add(name)
+            for key, target in self._modifiers.get(name, ()):
+                if buttons.get(key) and target in self._layers:
+                    name = target
+                    break
+            else:
+                break
+        return name
 
     def update(self, state: dict[str, Any], mouse: Any, keyboard: Any) -> None:
-        current_time = time.time()
-        active_layer = self._resolve_layer(state)
+        now = time.perf_counter()
+        self._mouse = mouse
+        buttons = state["buttons"]
+        layer = self._resolve_layer(buttons)
+        if self._active_layer != layer:
+            for action in self._layers.get(self._active_layer, ()):
+                action.deactivate(mouse)
+            if self._wheel and self._wheel.visible:
+                self._wheel.cancel(state)
+            self._active_layer = layer
 
-        layer = self.profile.layers.get(active_layer)
-        if not layer:
-            self.last_state = state
-            return
+        # Claim the pointer on the very first frame, regardless of JSON order.
+        # One open menu owns it until cancellation/commit and recentering.
+        wheel = self._wheel
+        if wheel is None:
+            for candidate in self._wheels.get(layer, ()):
+                if buttons.get(candidate._input_name) and not (
+                    self.last_state and self.last_state["buttons"].get(candidate._input_name)
+                ):
+                    wheel = candidate
+                    break
+        axes = ()
+        if wheel is not None:
+            wheel.update(state, self.last_state, mouse, keyboard, now)
+            self._wheel = wheel if wheel.grabbing_pointer else None
+            axes = wheel.pointer_axes
 
-        # While a wheel is aiming (or waiting for the stick to fall back after
-        # a cancel) the stick that points at it must not drag the mouse.
-        pointer_axes = {
-            axis
-            for wheel in self._wheel_actions
-            if wheel.grabbing_pointer
-            for axis in wheel.pointer_axes
-        }
-        # A wheel aimed with the d-pad reads UP/DOWN/LEFT/RIGHT as its axes, so
-        # the bindings on those buttons have to stay quiet while it is open.
-        muted_inputs = {
-            name for axis in pointer_axes for name in DPAD_AXIS_INPUTS.get(axis, ())
-        }
-
-        for input_name, action_cfg in layer.actions.items():
-            if action_cfg.kind == "none":
-                continue
-            if input_name in muted_inputs:
-                continue
-            if action_cfg.kind == "mouse_move" and (
-                action_cfg.x_axis in pointer_axes or action_cfg.y_axis in pointer_axes
-            ):
-                continue
-            runtime = self._runtime_actions.get((active_layer, input_name))
-            if runtime is None:
-                continue
-            runtime.update(state, self.last_state, mouse, keyboard, current_time)
-
+        for action in self._layers.get(layer, ()):
+            if axes:
+                if "dx" in axes and action._input_name.removeprefix("DPAD_") in (
+                    *DPAD_AXIS_INPUTS["dx"],
+                    *DPAD_AXIS_INPUTS["dy"],
+                ):
+                    action.deactivate(mouse)
+                    continue
+                if isinstance(action, MouseMoveRuntimeAction) and action.config.x_axis in axes:
+                    action.deactivate(mouse)
+                    continue
+            action.update(state, self.last_state, mouse, keyboard, now)
         self.last_state = state
 
     def close(self) -> None:
-        """Release on-screen state, e.g. when the controller goes away."""
-        for action in self._wheel_actions:
-            action.hide()
+        """End drags, voice capture and overlays on every session exit."""
+        for action in self._layers.get(self._active_layer, ()):
+            action.deactivate(self._mouse)
+        for wheels in self._wheels.values():
+            for wheel in wheels:
+                wheel.hide()
+                wheel.overlay.close()
+        self._wheel = None
+        self.last_state = None
 
 
 # ---------------------------------------------------------------------------
 # Legacy action stubs (preserved so ACTION_CONFIG.py can still be imported
 # and migrated to the new v2 profile format by profile_manager).
 # ---------------------------------------------------------------------------
+
 
 class _LegacyAction:
     def update(self, state, last_state, mouse, keyboard):

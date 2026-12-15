@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 import pygame
 
@@ -15,165 +15,69 @@ from config_models import (
 )
 
 
-class GenericController:
-    def __init__(
-        self,
-        hardware: HardwareMapping,
-        auto_activate_index: Optional[int] = None,
-        xbox_trigger_fix: bool = True,
-    ):
-        if not hardware or not hardware.inputs:
-            raise ValueError("必须提供有效的硬件映射 (hardware mapping)。")
+class Devices:
+    """One SDL owner on the main thread. Device indices change, instance IDs don't."""
 
-        self.hardware = hardware
-        self.xbox_trigger_fix = xbox_trigger_fix
+    def __init__(self) -> None:
+        if not pygame.display.get_init():
+            pygame.display.init()
+        if not pygame.joystick.get_init():
+            pygame.joystick.init()
+        self.connected: dict[int, Any] = {}
+        self._refresh()
 
-        self.button_map: dict[int, str] = {}
-        self.axis_map: dict[int, str] = {}
-        self.dpad_config: Optional[DpadAxesMapping | HatMapping] = None
-
-        for logical_name, hw in hardware.inputs.items():
-            if hw is None:
+    def _refresh(self) -> None:
+        attached = {}
+        for index in range(pygame.joystick.get_count()):
+            try:
+                joy = pygame.joystick.Joystick(index)
+                attached[joy.get_instance_id()] = joy
+            except pygame.error:
+                # Removed between get_count and open. Retry on the next pump.
                 continue
-            if isinstance(hw, ButtonMapping):
-                self.button_map[hw.index] = logical_name
-            elif isinstance(hw, AxisMapping):
-                self.axis_map[hw.index] = logical_name
-            elif isinstance(hw, (DpadAxesMapping, HatMapping)):
-                if logical_name == "dpad":
-                    self.dpad_config = hw
+        self.connected = attached
 
-        self.joysticks: dict[int, pygame.joystick.Joystick] = {}
-        self.active_joy: Optional[pygame.joystick.Joystick] = None
-        self.trigger_initialized = {"lt": False, "rt": False}
-
-        # Cached capabilities of the active joystick
-        self._num_buttons = 0
-        self._num_axes = 0
-        self._num_hats = 0
-
-        pygame.joystick.init()
-        for i in range(pygame.joystick.get_count()):
-            self._add_joystick(i)
-
-        if auto_activate_index is not None:
-            self._try_auto_activate(auto_activate_index)
-
-        if not self.active_joy:
-            print("等待手柄输入以激活...")
-
-    def _add_joystick(self, device_index: int) -> None:
-        try:
-            joy = pygame.joystick.Joystick(device_index)
-            instance_id = joy.get_instance_id()
-            if instance_id in self.joysticks:
-                return
-            self.joysticks[instance_id] = joy
-            if not joy.get_init():
-                joy.init()
-            print(f"系统挂载设备: '{joy.get_name()}' (ID: {instance_id})")
-        except pygame.error as e:
-            print(f"添加手柄错误: {e}")
-
-    def _remove_joystick(self, instance_id: int) -> bool:
-        was_active = False
-        if instance_id in self.joysticks:
-            joy_name = self.joysticks[instance_id].get_name()
-            print(f"\n设备 '{joy_name}' (ID: {instance_id}) 已断开。")
-            del self.joysticks[instance_id]
-
-        if self.active_joy and self.active_joy.get_instance_id() == instance_id:
-            print("❌ 当前活动手柄已断开。")
-            self.active_joy = None
-            was_active = True
-        return was_active
-
-    def _try_auto_activate(self, device_index: int) -> None:
-        """Try to activate the joystick with the given device index."""
-        try:
-            joy = pygame.joystick.Joystick(device_index)
-            instance_id = joy.get_instance_id()
-            if instance_id not in self.joysticks:
-                self._add_joystick(device_index)
-            self.active_joy = self.joysticks.get(instance_id)
-            if self.active_joy:
-                self.trigger_initialized = {"lt": False, "rt": False}
-                self._cache_capabilities()
-                print(
-                    f"\n🎮 手柄已自动激活: {self.active_joy.get_name()} "
-                    f"(ID: {self.active_joy.get_instance_id()})"
-                )
-        except pygame.error as e:
-            print(f"自动激活失败: {e}")
-
-    def _cache_capabilities(self) -> None:
-        if self.active_joy is None:
-            return
-        self._num_buttons = self.active_joy.get_numbuttons()
-        self._num_axes = self.active_joy.get_numaxes()
-        self._num_hats = self.active_joy.get_numhats()
-
-    def read(self) -> Optional[dict[str, Any]]:
-        active_joy_disconnected = False
-
+    def pump(self) -> list:
         try:
             events = pygame.event.get()
-        except (SystemError, pygame.error, KeyError) as e:
-            # pygame 在手柄热插拔时可能抛出内部错误；清掉事件队列并重试
-            print(f"[GenericController] 读取事件异常: {e}")
-            try:
-                pygame.event.clear()
-            except Exception:
-                pass
-            return None
+            changed = any(e.type in (pygame.JOYDEVICEREMOVED, pygame.JOYDEVICEADDED) for e in events)
+            if changed or len(self.connected) != pygame.joystick.get_count():
+                self._refresh()
+            return events
+        except (SystemError, pygame.error, KeyError):
+            # SDL can drop the removal event during rapid reconnects.
+            pygame.event.clear()
+            self._refresh()
+            return []
 
-        for event in events:
-            if event.type == pygame.JOYDEVICEADDED:
-                self._add_joystick(event.device_index)
-                if not self.active_joy:
-                    print("新设备已连接。请按键激活...")
 
-            elif event.type == pygame.JOYDEVICEREMOVED:
-                if self._remove_joystick(event.instance_id):
-                    active_joy_disconnected = True
+class GenericController:
+    """Translate one already-open joystick. Never switch hardware under a profile."""
 
-            elif self.active_joy is None:
-                if (
-                    event.type == pygame.JOYBUTTONDOWN
-                    or (
-                        event.type == pygame.JOYAXISMOTION
-                        and abs(event.value) > 0.8
-                    )
-                    or (
-                        event.type == pygame.JOYHATMOTION
-                        and event.value != (0, 0)
-                    )
-                ):
-                    joy_to_activate = self.joysticks.get(event.instance_id)
-                    if joy_to_activate:
-                        self.active_joy = joy_to_activate
-                        self.trigger_initialized = {"lt": False, "rt": False}
-                        self._cache_capabilities()
-                        print(
-                            f"\n🎮 手柄已激活: {self.active_joy.get_name()} "
-                            f"(ID: {self.active_joy.get_instance_id()})"
-                        )
-                        break
+    def __init__(self, hardware: HardwareMapping, joy: Any):
+        if not hardware or not hardware.inputs:
+            raise ValueError("必须提供有效的硬件映射")
+        self.active_joy = joy
+        self._num_buttons = joy.get_numbuttons()
+        self._num_axes = joy.get_numaxes()
+        self._num_hats = joy.get_numhats()
+        self.trigger_initialized = {"lt": False, "rt": False}
 
-        if active_joy_disconnected:
-            return {"status": "disconnected"}
-        if self.active_joy is None:
-            return None
+        self.button_map = {
+            name: hw.index
+            for name, hw in hardware.inputs.items()
+            if isinstance(hw, ButtonMapping) and 0 <= hw.index < self._num_buttons
+        }
+        self.axis_map = {
+            name: hw.index
+            for name, hw in hardware.inputs.items()
+            if isinstance(hw, AxisMapping) and 0 <= hw.index < self._num_axes
+        }
+        self.dpad_config = hardware.get("dpad")
 
+    def read(self) -> dict[str, Any]:
         joy = self.active_joy
-
-        # Buttons
-        buttons = {name: False for name in self.button_map.values()}
-        for i in range(self._num_buttons):
-            if joy.get_button(i):
-                name = self.button_map.get(i)
-                if name:
-                    buttons[name] = True
+        buttons = {name: bool(joy.get_button(index)) for name, index in self.button_map.items()}
 
         # Directional aliases
         for direction in ("UP", "DOWN", "LEFT", "RIGHT"):
@@ -226,34 +130,30 @@ class GenericController:
         dx = float(buttons["RIGHT"]) - float(buttons["LEFT"])
         dy = float(buttons["UP"]) - float(buttons["DOWN"])
 
-        # Axes
-        axes: dict[str, float] = {}
-        for name in self.axis_map.values():
-            axes[name] = -1.0 if name in ("lt", "rt") else 0.0
-
-        for i in range(self._num_axes):
-            axis_name = self.axis_map.get(i)
-            if not axis_name:
-                continue
+        axes = {}
+        for axis_name, i in self.axis_map.items():
             value = joy.get_axis(i)
-
-            if axis_name in ("lt", "rt") and self.xbox_trigger_fix:
-                if value == 0.0 and not self.trigger_initialized[axis_name]:
+            if axis_name in ("lt", "rt"):
+                # Some Xbox drivers report a spurious half-press until the first event.
+                if value == 0 and not self.trigger_initialized[axis_name]:
                     value = -1.0
-                elif value != 0.0:
+                else:
                     self.trigger_initialized[axis_name] = True
-
+                value = (value + 1.0) / 2.0
             if axis_name in ("ly", "ry"):
                 value *= -1
             axes[axis_name] = value
 
-        lt_val = (axes.get("lt", -1.0) + 1.0) / 2.0
-        rt_val = (axes.get("rt", -1.0) + 1.0) / 2.0
+        for trigger in ("lt", "rt"):
+            name = trigger.upper()
+            digital = buttons.get(trigger, False) or buttons.get(name, False)
+            axes.setdefault(trigger, float(digital))
+            buttons[name] = digital or axes[trigger] >= 0.5
 
         return {
             "buttons": buttons,
-            "lt": lt_val,
-            "rt": rt_val,
+            "lt": axes["lt"],
+            "rt": axes["rt"],
             "lx": axes.get("lx", 0.0),
             "ly": axes.get("ly", 0.0),
             "rx": axes.get("rx", 0.0),
@@ -261,10 +161,3 @@ class GenericController:
             "dx": dx,
             "dy": dy,
         }
-
-    def close(self) -> None:
-        self.active_joy = None
-        self.joysticks.clear()
-        if pygame.joystick.get_init():
-            pygame.joystick.quit()
-        print("控制器资源已释放。")

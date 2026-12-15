@@ -5,23 +5,24 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Optional
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
 
+from bluetooth import ALIASES, canonical_name
 from config_models import (
     Action,
     AnalogScrollAction,
-    ButtonMapping,
     CapsWriterAction,
     DpadAxesMapping,
     HardwareInput,
     HardwareMapping,
-    HatMapping,
     KeyAction,
     Layer,
     ModifierAction,
     MouseClickAction,
     MouseMoveAction,
-    NoAction,
     Profile,
     ProfileSettings,
     ScrollAction,
@@ -29,6 +30,7 @@ from config_models import (
     action_to_dict,
     hardware_input_from_value,
     hardware_input_to_value,
+    validate_action,
 )
 
 
@@ -60,7 +62,7 @@ def _normalize_modifiers(modifier: Any) -> list[str]:
 def _hardware_from_old_map(data: dict[str, Any]) -> HardwareMapping:
     """Convert old map_*.json (list or dict format) into HardwareMapping."""
     name = data.get("name", "")
-    inputs: dict[str, Optional[HardwareInput]] = {}
+    inputs: dict[str, HardwareInput | None] = {}
     dpad_axes: dict[str, int] = {}
 
     for key, value in data.items():
@@ -74,7 +76,6 @@ def _hardware_from_old_map(data: dict[str, Any]) -> HardwareMapping:
             kind = value.get("type")
             if kind == "axis" and upper_key.startswith("DPAD_"):
                 axis_index = int(value["index"])
-                axis_value = int(value.get("value", 0))
                 if upper_key in ("DPAD_UP", "DPAD_DOWN"):
                     dpad_axes.setdefault("y_axis", axis_index)
                 elif upper_key in ("DPAD_LEFT", "DPAD_RIGHT"):
@@ -109,8 +110,8 @@ def _actions_from_old_action_config() -> tuple[dict[str, Action], dict[str, dict
 
     try:
         import ACTION_CONFIG as ac
-    except Exception:
-        return default_actions, modifier_layers
+    except ImportError as exc:
+        raise ValueError(f"无法读取旧版动作配置，未写入文件 · {exc}") from exc
 
     # First pass: convert simple actions.
     for action in ac.ACTION_CONFIG:
@@ -167,14 +168,14 @@ def _actions_from_old_action_config() -> tuple[dict[str, Action], dict[str, dict
             )
 
     # Second pass: any button used as a combo modifier becomes a layer switch.
-    for layer_name, actions in modifier_layers.items():
+    for layer_name in modifier_layers:
         mod_btn = layer_name.replace("layer_", "", 1)
         default_actions[mod_btn] = ModifierAction(target_layer=layer_name)
 
     return default_actions, modifier_layers
 
 
-def _build_default_profile(hardware: HardwareMapping) -> Profile:
+def build_default_profile(hardware: HardwareMapping) -> Profile:
     """Build a minimal default profile from legacy ACTION_CONFIG."""
     default_actions, modifier_layers = _actions_from_old_action_config()
 
@@ -189,37 +190,58 @@ def _build_default_profile(hardware: HardwareMapping) -> Profile:
     )
 
 
-def load_profile(controller_name: str, mapping_dir: str = ".") -> Profile:
-    """Load a profile. Migrate from old map_*.json + ACTION_CONFIG if no profile exists."""
-    profile_file = os.path.join(mapping_dir, sanitize_filename(controller_name))
+PROFILE_DIR = Path(__file__).resolve().parent
 
-    if os.path.exists(profile_file):
-        with open(profile_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return _profile_from_dict(data)
 
-    # Fallback: migrate from old map file
-    old_map_file = os.path.join(mapping_dir, _old_map_filename(controller_name))
-    if os.path.exists(old_map_file):
-        with open(old_map_file, "r", encoding="utf-8") as f:
-            old_data = json.load(f)
-        hardware = _hardware_from_old_map(old_data)
-        profile = _build_default_profile(hardware)
-        print(
-            f"⚠️ 找不到配置文件 {profile_file}，已按旧版 ACTION_CONFIG.py 重建。"
-            "只存在于 profile 里的绑定（例如功能转轮）不会恢复。"
-        )
-        save_profile(profile, mapping_dir=mapping_dir)
+def profile_path(controller_name: str, mapping_dir=PROFILE_DIR) -> Path:
+    """Prefer a dedicated profile. Use a known model alias before a legacy map."""
+    path = Path(mapping_dir) / sanitize_filename(controller_name)
+    if not path.exists():
+        for names in ALIASES:
+            if canonical_name(controller_name) == names[0].casefold():
+                for name in names:
+                    alias = path.with_name(sanitize_filename(name))
+                    if alias.exists():
+                        return alias
+    return path
+
+
+def file_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+    except FileNotFoundError:
+        return None
+
+
+def read_profile(path: Path) -> Profile:
+    """Read without migrating or writing. Also used to validate hot reloads."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        profile = _profile_from_dict(data)
+        if sanitize_filename(profile.name) != path.name:
+            raise ValueError("手柄名与配置文件名不一致")
+        validate_profile(profile)
         return profile
+    except (TypeError, KeyError, AttributeError, OverflowError, ValueError) as exc:
+        raise ValueError(f"{path.name} · {exc}") from exc
 
-    # Nothing found: return empty profile
+
+def load_profile(controller_name: str, mapping_dir=PROFILE_DIR) -> Profile:
+    path = profile_path(controller_name, mapping_dir)
+    if path.exists():
+        return read_profile(path)
+    old_path = path.with_name(path.name.replace("profile_", "map_", 1))
+    if old_path.exists():
+        hardware = _hardware_from_old_map(json.loads(old_path.read_text(encoding="utf-8")))
+        # Some old maps contain the name of the controller they were copied from.
+        # Never let one of these overwrite another controller's profile.
+        hardware.name = controller_name
+        profile = build_default_profile(hardware)
+        save_profile(profile, mapping_dir)
+        print(f"已从旧映射 {old_path.name} 导入默认动作。")
+        return profile
     return Profile(name=controller_name)
-
-
-def _old_map_filename(name: str) -> str:
-    s = re.sub(r"[^\w\s-]", "", name).strip()
-    s = re.sub(r"[-\s]+", "_", s)
-    return f"map_{s}.json"
 
 
 def _profile_from_dict(data: dict[str, Any]) -> Profile:
@@ -227,9 +249,11 @@ def _profile_from_dict(data: dict[str, Any]) -> Profile:
     name = data.get("name", "")
 
     hardware_data = data.get("hardware", {})
-    inputs: dict[str, Optional[HardwareInput]] = {}
+    inputs: dict[str, HardwareInput | None] = {}
     for k, v in hardware_data.items():
         inputs[k] = hardware_input_from_value(v)
+        if v is not None and inputs[k] is None:
+            raise ValueError(f"无效的硬件映射 · {k}")
     hardware = HardwareMapping(name=name, inputs=inputs)
 
     settings_data = data.get("settings", {})
@@ -238,10 +262,13 @@ def _profile_from_dict(data: dict[str, Any]) -> Profile:
     layers_data = data.get("layers", {})
     layers: dict[str, Layer] = {}
     for layer_name, layer_data in layers_data.items():
-        actions_data = layer_data if isinstance(layer_data, dict) else layer_data.get("actions", {})
+        actions_data = layer_data.get("actions", layer_data)
         actions: dict[str, Action] = {}
         for input_name, action_data in actions_data.items():
-            actions[input_name] = action_from_dict(action_data)
+            action = action_from_dict(action_data)
+            if action_data and action.kind != action_data.get("kind", action_data.get("type")):
+                raise ValueError(f"{layer_name} / {input_name} · 动作类型或字段无效")
+            actions[input_name] = action
         layers[layer_name] = Layer(name=layer_name, actions=actions)
 
     if "default" not in layers:
@@ -260,46 +287,67 @@ def _profile_to_dict(profile: Profile) -> dict[str, Any]:
     layers_dict: dict[str, Any] = {}
     for layer_name, layer in profile.layers.items():
         layers_dict[layer_name] = {
-            input_name: action_to_dict(action)
-            for input_name, action in layer.actions.items()
+            input_name: action_to_dict(action) for input_name, action in layer.actions.items()
         }
 
     hardware_dict = {
-        k: hardware_input_to_value(v)
-        for k, v in profile.hardware.inputs.items()
-        if v is not None
+        k: hardware_input_to_value(v) for k, v in profile.hardware.inputs.items() if v is not None
     }
 
     return {
         "version": profile.version,
         "name": profile.name,
         "hardware": hardware_dict,
-        "settings": {
-            "mouse_sensitivity": profile.settings.mouse_sensitivity,
-            "mouse_deadzone": profile.settings.mouse_deadzone,
-            "scroll_initial_delay": profile.settings.scroll_initial_delay,
-            "scroll_repeat_rate": profile.settings.scroll_repeat_rate,
-            "poll_interval": profile.settings.poll_interval,
-        },
+        "settings": asdict(profile.settings),
         "layers": layers_dict,
     }
 
 
-def save_profile(profile: Profile, mapping_dir: str = ".") -> str:
-    """Save profile to disk and return the file path."""
-    profile_file = os.path.join(mapping_dir, sanitize_filename(profile.name or "unknown"))
-    data = _profile_to_dict(profile)
-    with open(profile_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
-    return profile_file
+def validate_profile(profile: Profile) -> None:
+    if not profile.name.strip():
+        raise ValueError("手柄名不能为空")
+    profile.settings.validate()
+    for key, hw in profile.hardware.inputs.items():
+        if hw is not None:
+            indices = (hw.x_axis, hw.y_axis) if isinstance(hw, DpadAxesMapping) else (hw.index,)
+            if min(indices) < 0:
+                raise ValueError(f"{key} · 硬件编号不能为负数")
+    for name, layer in profile.layers.items():
+        for button, action in layer.actions.items():
+            try:
+                validate_action(action)
+                if isinstance(action, ModifierAction) and action.target_layer not in profile.layers:
+                    raise ValueError(f"找不到层「{action.target_layer}」")
+            except ValueError as exc:
+                raise ValueError(f"{name} / {button} · {exc}") from exc
 
 
-def list_profiles(mapping_dir: str = ".") -> list[str]:
-    """Return names of controllers that have a v2 profile."""
-    profiles = []
-    if not os.path.isdir(mapping_dir):
-        return profiles
-    for fname in os.listdir(mapping_dir):
-        if fname.startswith("profile_") and fname.endswith(".json"):
-            profiles.append(fname[8:-5])
-    return profiles
+def save_profile(profile: Profile, mapping_dir=PROFILE_DIR) -> str:
+    """Publish a complete file in one rename. A failed save keeps the old file."""
+    validate_profile(profile)
+    path = Path(mapping_dir) / sanitize_filename(profile.name)
+    payload = json.dumps(_profile_to_dict(profile), indent=4, ensure_ascii=False, allow_nan=False)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(payload + "\n")
+        if path.exists():
+            tmp_path.chmod(path.stat().st_mode & 0o777)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return str(path)
+
+
+def list_profiles(mapping_dir=PROFILE_DIR) -> list[str]:
+    names = []
+    for path in sorted(Path(mapping_dir).glob("profile_*.json")):
+        try:
+            names.append(read_profile(path).name)
+        except (OSError, ValueError) as exc:
+            print(f"[配置] {exc}")
+    return names
