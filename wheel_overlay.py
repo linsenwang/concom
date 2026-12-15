@@ -510,7 +510,7 @@ class RadialWheelOverlay:
             self._window = self._view = None
 
 
-def preview_png(segments, selected: int, size: int) -> bytes:
+def preview_png(segments, selected: int, size: int, *, dark=False) -> bytes:
     """Render the same artwork off screen, without opening a window or firing actions."""
     if not APPKIT_AVAILABLE:
         return b""
@@ -535,6 +535,7 @@ def preview_png(segments, selected: int, size: int) -> bytes:
                 [s.width for s in segments],
                 [action_symbol(s.action) for s in segments],
                 preview=True,
+                dark=dark,
             )
         finally:
             ctx.restoreGraphicsState()

@@ -39,7 +39,21 @@ class DpadAxesMapping:
     y_axis: int = 0
 
 
-HardwareInput = ButtonMapping | AxisMapping | HatMapping | DpadAxesMapping
+@dataclass
+class DirectionMapping:
+    """A single side of a physical axis or hat, usable as a button."""
+
+    source: str
+    index: int
+    sign: int
+    kind: str = "direction"
+
+    def __post_init__(self):
+        if self.source not in ("axis", "hat_x", "hat_y") or self.sign not in (-1, 1):
+            raise ValueError("无效的方向映射")
+
+
+HardwareInput = ButtonMapping | AxisMapping | HatMapping | DpadAxesMapping | DirectionMapping
 
 
 HARDWARE_DISPATCH = {
@@ -47,6 +61,7 @@ HARDWARE_DISPATCH = {
     "axis": AxisMapping,
     "hat": HatMapping,
     "axes": DpadAxesMapping,
+    "direction": DirectionMapping,
 }
 
 
@@ -63,6 +78,8 @@ def hardware_input_from_value(value: Any) -> HardwareInput | None:
             return AxisMapping(index=int(value["index"]))
         if kind == "hat":
             return HatMapping(index=int(value["index"]))
+        if kind == "direction":
+            return DirectionMapping(value["source"], int(value["index"]), int(value["sign"]))
         if kind == "axes":
             return DpadAxesMapping(
                 x_axis=int(value["x_axis"]),
@@ -80,7 +97,7 @@ def hardware_input_from_value(value: Any) -> HardwareInput | None:
             return HatMapping(index=int(value[1]))
         return None
 
-    if isinstance(value, (ButtonMapping, AxisMapping, HatMapping, DpadAxesMapping)):
+    if isinstance(value, HardwareInput):
         return value
 
     return None
@@ -89,6 +106,8 @@ def hardware_input_from_value(value: Any) -> HardwareInput | None:
 def hardware_input_to_value(hw: HardwareInput | None) -> Any | None:
     if hw is None:
         return None
+    if isinstance(hw, DirectionMapping):
+        return asdict(hw)
     return (
         [hw.kind, hw.index]
         if hw.kind != "axes"
@@ -115,6 +134,25 @@ class HardwareMapping:
     name: str = ""
     # Logical input name -> hardware input
     inputs: dict[str, HardwareInput | None] = field(default_factory=dict)
+
+    def individual_inputs(self) -> dict[str, HardwareInput | None]:
+        """Expand the legacy shared d-pad without modifying the saved profile."""
+        inputs = self.inputs.copy()
+        pad = inputs.pop("dpad", None)
+        for axis, directions in DPAD_AXIS_INPUTS.items():
+            for sign, direction in zip((1, -1), directions):
+                if isinstance(pad, DpadAxesMapping):
+                    hw = (
+                        DirectionMapping("axis", pad.x_axis, sign)
+                        if axis == "dx"
+                        else DirectionMapping("axis", pad.y_axis, -sign)
+                    )
+                elif isinstance(pad, HatMapping):
+                    hw = DirectionMapping("hat_x" if axis == "dx" else "hat_y", pad.index, sign)
+                else:
+                    continue
+                inputs.setdefault("DPAD_" + direction, hw)
+        return inputs
 
     def get(self, name: str) -> HardwareInput | None:
         return self.inputs.get(name)
