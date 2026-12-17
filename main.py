@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import time
+from pathlib import Path
 
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "hide"
 os.environ["SDL_NO_SIGNAL_HANDLERS"] = "1"
@@ -63,15 +64,25 @@ def _pace(next_tick: float, poll_interval: float) -> float:
     return next_tick
 
 
-def _active_profile(devices, preferred: str | None):
+def _active_profile(devices, preferred: str | None, waiting_file: Path | None = None):
     """Find a mapped device. An unknown first device must not block another one."""
     from bluetooth import canonical_name
     from profile_manager import load_profile
 
     print("等待手柄连接…" if not preferred else f"等待「{preferred}」连接…", flush=True)
     warnings = {}
+    waiting = None
     while True:
         devices.pump()
+        # The Bluetooth hook can recover a missed SDL hotplug. Only advertise
+        # an empty device list, never a profile mismatch or an active session.
+        empty = not devices.connected and not preferred
+        if waiting_file is not None and waiting != empty:
+            if empty:
+                waiting_file.write_text(str(os.getpid()))
+            else:
+                waiting_file.unlink(missing_ok=True)
+            waiting = empty
         for instance, joy in devices.connected.items():
             name = joy.get_name()
             if preferred and canonical_name(name) != canonical_name(preferred):
@@ -241,9 +252,10 @@ def _run_daemon(args) -> None:
     from pynput.mouse import Controller as MouseController
 
     mouse, keyboard = MouseController(), KeyboardController()
+    waiting_file = Path(__file__).with_name(".concom-waiting.lock")
     while True:
         try:
-            instance, name, profile = _active_profile(devices, args.controller)
+            instance, name, profile = _active_profile(devices, args.controller, waiting_file)
             if _run_session(devices, instance, name, profile, mouse, keyboard, args):
                 raise SystemExit(IDLE_EXIT_CODE)
         except pygame.error as exc:

@@ -255,6 +255,29 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(main._active_profile(self.devices, None)[0], 7)
         self.assertEqual(main._active_profile(self.devices, "Xbox Wireless Controller")[0], 7)
 
+    def test_discovery_marker_tracks_only_missing_sdl_devices(self):
+        marker = self.path.parent / "waiting"
+        other = Mock()
+        other.get_name.return_value = "Not Configured"
+        for preferred in (None, XBOX):
+            with self.subTest(preferred=preferred):
+                marker.write_text("stale")
+                self.devices.connected.clear()
+                states = []
+
+                def connect(_):
+                    states.append(marker.read_text() if marker.exists() else None)
+                    if len(states) == 1:
+                        self.devices.connected[1] = other
+                    else:
+                        self.devices.connected[7] = self.joy
+
+                with patch("main.time.sleep", side_effect=connect):
+                    found = main._active_profile(self.devices, preferred, marker)
+                self.assertEqual(found[0], 7)
+                self.assertEqual(states, [None if preferred else str(os.getpid()), None])
+                self.assertFalse(marker.exists())
+
     def test_preview_resumes_only_after_release(self):
         self.args.idle_timeout = 0
         self.fn = lambda: setattr(self.joy.get_button, "return_value", int(self.t in (1, 2, 3, 4, 7)))
