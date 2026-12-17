@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import time
+from threading import Event
 
 # The first name is the name used by the shipped SDL profile.
 ALIASES = (
@@ -52,16 +53,25 @@ def _target(name: str, paired: bool) -> tuple[str, str]:
     return matches[0]
 
 
-def set_connection(name: str, *, connect: bool) -> bool:
+def set_connection(name: str, *, connect: bool, cancelled: Event | None = None) -> bool:
     """Request and verify a change by address. This never pairs or forgets devices."""
     verb = "连接" if connect else "断开"
     desired = "1" if connect else "0"
     try:
+        if cancelled and cancelled.is_set():
+            return False
         address, actual = _target(name, paired=connect)
+        # An input or a hotplug may have invalidated this idle request during lookup.
+        if cancelled and cancelled.is_set():
+            return False
         if not connect or _blueutil("--is-connected", address) != desired:
-            _blueutil("--connect" if connect else "--disconnect", address, timeout=8 if connect else 3)
+            _blueutil(
+                "--connect" if connect else "--disconnect", address, timeout=8 if connect else 3
+            )
         deadline = time.monotonic() + 2
         while True:
+            if cancelled and cancelled.is_set():
+                return False
             if _blueutil("--is-connected", address) == desired:
                 print(f"[蓝牙] 已{verb}「{actual}」")
                 return True

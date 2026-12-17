@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 import bluetooth
-import main
 import profile_manager as pm
 from Action import ProfileRunner
 from config_models import (
@@ -24,6 +23,7 @@ from config_models import (
     WheelAction,
     WheelSegment,
 )
+from engine import options, service, session
 from GenericController import GenericController
 
 ADDRESS = "11-22-33-44-55-66"
@@ -75,8 +75,9 @@ class BluetoothTests(unittest.TestCase):
                 self.assertFalse(bluetooth.set_connection(XBOX, connect=False))
 
     def test_no_false_success_on_unchanged_state(self):
-        with patch("bluetooth._blueutil", side_effect=[json.dumps([PAD]), "", "1"]), patch(
-            "bluetooth.time.monotonic", side_effect=[1, 4]
+        with (
+            patch("bluetooth._blueutil", side_effect=[json.dumps([PAD]), "", "1"]),
+            patch("bluetooth.time.monotonic", side_effect=[1, 4]),
         ):
             self.assertFalse(bluetooth.set_connection(XBOX, connect=False))
 
@@ -106,7 +107,9 @@ class RunnerTests(unittest.TestCase):
         self.runner = ProfileRunner(self.profile)
 
     def update(self, *buttons, **axes):
-        self.runner.update({"buttons": dict.fromkeys(buttons, True), **axes}, self.mouse, self.keyboard)
+        self.runner.update(
+            {"buttons": dict.fromkeys(buttons, True), **axes}, self.mouse, self.keyboard
+        )
 
     def test_same_frame_claim_and_single_commit(self):
         self.update("Y", "RIGHT", dx=1)
@@ -198,16 +201,22 @@ class SessionTests(unittest.TestCase):
         self.path = Path(pm.save_profile(self.profile, self.temp.name))
 
     def session(self, paused=lambda: False):
-        with patch("main.time.perf_counter", side_effect=lambda: self.t), patch(
-            "main._pace", return_value=0
-        ), patch("profile_manager.profile_path", return_value=self.path), patch(
-            "runtime_lock.output_paused", side_effect=paused
-        ), patch(
-            "bluetooth.set_connection", return_value=False
-        ) as self.connection:
-            return main._run_session(
-                self.devices, 7, XBOX, self.profile, self.mouse, self.keyboard, self.args
-            )
+        with (
+            patch("engine.session.time.perf_counter", side_effect=lambda: self.t),
+            patch("engine.session._pace", return_value=0),
+            patch("profile_manager.profile_path", return_value=self.path),
+            patch("runtime_lock.output_paused", side_effect=paused),
+            patch("bluetooth.set_connection", return_value=False) as self.connection,
+        ):
+            return session.ControllerSession(
+                self.devices,
+                7,
+                XBOX,
+                self.profile,
+                self.mouse,
+                self.keyboard,
+                session.SessionOptions(**vars(self.args)),
+            ).run()
 
     def test_standby_does_not_loop_on_wired_pad(self):
         self.assertFalse(self.session())
@@ -252,8 +261,8 @@ class SessionTests(unittest.TestCase):
         other = Mock()
         other.get_name.return_value = "Not Configured"
         self.devices.connected = {1: other, 7: self.joy}
-        self.assertEqual(main._active_profile(self.devices, None)[0], 7)
-        self.assertEqual(main._active_profile(self.devices, "Xbox Wireless Controller")[0], 7)
+        self.assertEqual(service.discover(self.devices, None)[0], 7)
+        self.assertEqual(service.discover(self.devices, "Xbox Wireless Controller")[0], 7)
 
     def test_discovery_marker_tracks_only_missing_sdl_devices(self):
         marker = self.path.parent / "waiting"
@@ -265,22 +274,24 @@ class SessionTests(unittest.TestCase):
                 self.devices.connected.clear()
                 states = []
 
-                def connect(_):
+                def connect(_, states=states):
                     states.append(marker.read_text() if marker.exists() else None)
                     if len(states) == 1:
                         self.devices.connected[1] = other
                     else:
                         self.devices.connected[7] = self.joy
 
-                with patch("main.time.sleep", side_effect=connect):
-                    found = main._active_profile(self.devices, preferred, marker)
+                with patch("engine.service.time.sleep", side_effect=connect):
+                    found = service.discover(self.devices, preferred, marker)
                 self.assertEqual(found[0], 7)
                 self.assertEqual(states, [None if preferred else str(os.getpid()), None])
                 self.assertFalse(marker.exists())
 
     def test_preview_resumes_only_after_release(self):
         self.args.idle_timeout = 0
-        self.fn = lambda: setattr(self.joy.get_button, "return_value", int(self.t in (1, 2, 3, 4, 7)))
+        self.fn = lambda: setattr(
+            self.joy.get_button, "return_value", int(self.t in (1, 2, 3, 4, 7))
+        )
         self.session(paused=lambda: self.t <= 2)
         self.keyboard.tap.assert_called_once_with("a")
 
@@ -303,4 +314,4 @@ class SessionTests(unittest.TestCase):
     def test_bad_environment_falls_back_to_profile(self):
         for raw in ("nan", "-1", "inf", "not a number"):
             with patch.dict(os.environ, CC_IDLE_TIMEOUT=raw):
-                self.assertEqual(main._idle_timeout_seconds(42), 42)
+                self.assertEqual(options._idle_timeout_seconds(42), 42)

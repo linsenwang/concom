@@ -4,50 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
-import pygame
-
 from config_models import (
     AxisMapping,
     ButtonMapping,
     DirectionMapping,
     HardwareMapping,
 )
+from engine.sdl import Devices, pygame
 
-
-class Devices:
-    """One SDL owner on the main thread. Device indices change, instance IDs don't."""
-
-    def __init__(self) -> None:
-        if not pygame.display.get_init():
-            pygame.display.init()
-        if not pygame.joystick.get_init():
-            pygame.joystick.init()
-        self.connected: dict[int, Any] = {}
-        self._refresh()
-
-    def _refresh(self) -> None:
-        attached = {}
-        for index in range(pygame.joystick.get_count()):
-            try:
-                joy = pygame.joystick.Joystick(index)
-                attached[joy.get_instance_id()] = joy
-            except pygame.error:
-                # Removed between get_count and open. Retry on the next pump.
-                continue
-        self.connected = attached
-
-    def pump(self) -> list:
-        try:
-            events = pygame.event.get()
-            changed = any(e.type in (pygame.JOYDEVICEREMOVED, pygame.JOYDEVICEADDED) for e in events)
-            if changed or len(self.connected) != pygame.joystick.get_count():
-                self._refresh()
-            return events
-        except (SystemError, pygame.error, KeyError):
-            # SDL can drop the removal event during rapid reconnects.
-            pygame.event.clear()
-            self._refresh()
-            return []
+__all__ = ["Devices", "GenericController"]
 
 
 class GenericController:
@@ -80,9 +45,33 @@ class GenericController:
             and 0 <= hw.index < (self._num_axes if hw.source == "axis" else self._num_hats)
         }
 
-    def read(self) -> dict[str, Any]:
+    def intermediate_presses(self, events, instance):
+        """Replay taps completed between two polls, then let read() supply the final state."""
+        if not events or len(events) < 2:
+            return
+        edges = []
+        before = {}
+        for event in events:
+            if event.type not in (pygame.JOYBUTTONDOWN, pygame.JOYBUTTONUP):
+                continue
+            if event.instance_id != instance or event.button not in self.button_map.values():
+                continue
+            pressed = event.type == pygame.JOYBUTTONDOWN
+            before.setdefault(event.button, not pressed)
+            edges.append((event.button, pressed))
+        if len(edges) == len(before):
+            return  # Simultaneous different buttons still form a single chord.
+        for button, pressed in edges[:-1]:
+            before[button] = pressed
+            yield self.read(before)
+
+    def read(self, overrides=None) -> dict[str, Any]:
         joy = self.active_joy
         buttons = {name: bool(joy.get_button(index)) for name, index in self.button_map.items()}
+        if overrides:
+            for key, index in self.button_map.items():
+                if index in overrides:
+                    buttons[key] = overrides[index]
 
         for name, hw in self.directions.items():
             if hw.source == "axis":

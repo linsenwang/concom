@@ -71,15 +71,15 @@ class MacIntegrationTests(unittest.TestCase):
         sdl.SDL_JoystickOpen.restype = ctypes.c_void_p
         sdl.SDL_JoystickClose.argtypes = [ctypes.c_void_p]
         sdl.SDL_JoystickSetVirtualButton.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint8]
-        with patch.dict(
-            os.environ, SDL_VIDEODRIVER="dummy"
-        ), tempfile.TemporaryDirectory() as folder, patch.object(
-            gui, "profile_path", side_effect=lambda name: pm.profile_path(name, folder)
-        ), patch.object(
-            gui, "save_profile", side_effect=lambda p: pm.save_profile(p, folder)
-        ), patch.object(
-            gui.messagebox, "askyesno", return_value=False
-        ) as confirm:
+        with (
+            patch.dict(os.environ, SDL_VIDEODRIVER="dummy"),
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(
+                gui, "profile_path", side_effect=lambda name: pm.profile_path(name, folder)
+            ),
+            patch.object(gui, "save_profile", side_effect=lambda p: pm.save_profile(p, folder)),
+            patch.object(gui.messagebox, "askyesno", return_value=False) as confirm,
+        ):
             devices = Devices()
             self.addCleanup(pygame.quit)
             idx = sdl.SDL_JoystickAttachVirtual(1, 6, 20, 1)
@@ -121,17 +121,22 @@ class MacIntegrationTests(unittest.TestCase):
             self.assertTrue(app._save())
             result = pm.load_profile(profile.name, folder)
             self.assertEqual(result.hardware.get("Y").index, 18)
-            self.assertEqual(result.layers, pm.load_profile("Nintendo Switch Pro Controller").layers)
+            self.assertEqual(
+                result.layers, pm.load_profile("Nintendo Switch Pro Controller").layers
+            )
 
     def test_config_save_and_preview(self):
         import config_gui as gui
 
-        with tempfile.TemporaryDirectory() as folder, patch.object(
-            gui, "profile_path", side_effect=lambda name: pm.profile_path(name, folder)
-        ), patch.object(
-            gui, "save_profile", side_effect=lambda profile: pm.save_profile(profile, folder)
-        ), patch.object(
-            gui.messagebox, "showerror", side_effect=AssertionError
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(
+                gui, "profile_path", side_effect=lambda name: pm.profile_path(name, folder)
+            ),
+            patch.object(
+                gui, "save_profile", side_effect=lambda profile: pm.save_profile(profile, folder)
+            ),
+            patch.object(gui.messagebox, "showerror", side_effect=AssertionError),
         ):
             profile = pm.load_profile("Xbox Series X Controller")
             app = gui.ConfigApp(profile)
@@ -144,17 +149,17 @@ class MacIntegrationTests(unittest.TestCase):
             self.assertEqual(app.preview_index, 0)
             app._aim_preview({"lx": 0, "ly": 0})
             self.assertEqual(app.preview_index, -1)
-            self.assertEqual(app._collect(), profile.get_action("default", "Y"))
-            app.fields["deadzone"].set("0.61")
-            app.rows[0][0].set("示例")
+            self.assertEqual(app.form.collect(), profile.get_action("default", "Y"))
+            app.form.fields["deadzone"].set("0.61")
+            app.form.rows[0][0].set("示例")
             for theme in (gui.LIGHT, gui.DARK):
                 app._recolor(theme)
                 self.assertEqual(app.canvas["bg"], theme.surface)
-                self.assertEqual(app.rows[0][0].get(), "示例")
+                self.assertEqual(app.form.rows[0][0].get(), "示例")
                 self.assertEqual(app.preview_action.deadzone, 0.61)
             app.input_var.set("RS")
             app._switch_input()
-            app.fields["key"].set("z")
+            app.form.fields["key"].set("z")
             app.timeout.set("120")
             app.policy.set("断开并退出")
             self.assertTrue(app._save())
